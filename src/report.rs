@@ -2,7 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 // Copyright (C) 2026 Michael Büsch <m@bues.ch>
 
-use std::path::PathBuf;
+use serde::Deserialize;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
 use time::{UtcDateTime, format_description::parse_strftime_borrowed};
 
 pub mod command;
@@ -15,6 +19,29 @@ pub struct ReportEntry {
     pub vulnerable: bool,
     pub json: String,
     pub json_pretty: String,
+}
+
+#[derive(Deserialize)]
+struct AuditResult {
+    vulnerabilities: Vulnerabilities,
+}
+
+#[derive(Deserialize)]
+struct Vulnerabilities {
+    list: Vec<Vulnerability>,
+}
+
+#[derive(Deserialize)]
+struct Vulnerability {
+    advisory: Advisory,
+}
+
+#[derive(Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+struct Advisory {
+    package: String,
+    id: String,
+    title: String,
+    url: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -81,7 +108,7 @@ impl std::fmt::Display for Report {
         if self.failed() {
             writeln!(f, "Audit FAILED.")?;
         } else {
-            writeln!(f, "Audit results:")?;
+            writeln!(f, "Audited programs:")?;
             for entry in self.entries() {
                 writeln!(
                     f,
@@ -98,8 +125,54 @@ impl std::fmt::Display for Report {
             writeln!(f, "{msg}")?;
         }
 
-        // Vulnerability details
         if !self.failed() {
+            // Vulnerability summary
+            let mut vulnerabilities: BTreeMap<Advisory, BTreeSet<&std::path::Path>> =
+                BTreeMap::new();
+            let mut errors = vec![];
+            for entry in self.entries().iter().filter(|e| e.vulnerable) {
+                match serde_json::from_str::<AuditResult>(&entry.json) {
+                    Ok(result) if result.vulnerabilities.list.is_empty() => {
+                        errors.push(format!(
+                            "{}: vulnerability list is empty",
+                            entry.path.display()
+                        ));
+                    }
+                    Ok(result) => {
+                        for vulnerability in result.vulnerabilities.list {
+                            vulnerabilities
+                                .entry(vulnerability.advisory)
+                                .or_default()
+                                .insert(&entry.path);
+                        }
+                    }
+                    Err(error) => {
+                        errors.push(format!("{}: {error}", entry.path.display()));
+                    }
+                }
+            }
+            if !vulnerabilities.is_empty() {
+                writeln!(f, "\nVulnerable crates:")?;
+                for (advisory, programs) in vulnerabilities {
+                    writeln!(f, "  Package:  {}", advisory.package)?;
+                    writeln!(f, "  Title:    {}", advisory.title)?;
+                    writeln!(f, "  ID:       {}", advisory.id)?;
+                    let url = advisory.url.as_deref().unwrap_or("(not provided)");
+                    writeln!(f, "  URL:      {url}")?;
+                    write!(f, "  Programs: ")?;
+                    for (i, program) in programs.iter().enumerate() {
+                        let pfx = if i > 0 { ", " } else { "" };
+                        write!(f, "{pfx}{}", program.display())?;
+                    }
+                    writeln!(f)?;
+                    writeln!(f)?;
+                }
+            }
+            for error in errors {
+                writeln!(f, "  WARNING: Could not summarize {error}")?;
+            }
+
+            // Vulnerability details
             for entry in self.entries().iter().filter(|e| e.vulnerable) {
                 writeln!(f, "\n\n{}:\n{}", entry.path.display(), entry.json_pretty)?;
             }
@@ -117,7 +190,7 @@ mod tests {
         let report = Report::new();
         let rendered = format!("{report}");
         assert!(rendered.starts_with('['));
-        assert!(rendered.contains("Audit results:\n"));
+        assert!(rendered.contains("Audited programs:\n"));
     }
 }
 
